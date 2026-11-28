@@ -55,10 +55,16 @@ console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-a
 			expect(toolStart).toHaveBeenCalledWith("conv-agy-1:1", "run_command", { CommandLine: "ls" });
 			expect(toolEnd).toHaveBeenCalledWith("conv-agy-1:1", { output: "ok" });
 			expect(textDelta).toHaveBeenCalledWith("done");
-			expect(turnComplete).toHaveBeenCalledWith({
-				model: "gemini-4-hydrogen-medium",
-				usage: { inputTokens: 70, cacheReadTokens: 30, outputTokens: 20 },
-			});
+			expect(turnComplete).toHaveBeenCalledWith(
+				expect.objectContaining({
+					model: "gemini-4-hydrogen-medium",
+					usage: expect.objectContaining({
+						inputTokens: 70,
+						cacheReadTokens: 30,
+						outputTokens: 20,
+					}),
+				}),
+			);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

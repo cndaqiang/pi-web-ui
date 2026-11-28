@@ -1,20 +1,19 @@
-import { execFile } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
+import type { Writable } from "node:stream";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
-import { promisify } from "node:util";
-import { BaseAgentDriver, type AgentCapabilities, type AgentEventSink, type AgentTurnUsage } from "../driver-base.js";
-import type { PromptAttachment } from "../../protocol.js";
 import { probeEngineCliVersion, resolveEngineCliLaunch } from "../../engine-cli.js";
 import { spawnChildPiped, type SpawnedChild } from "../../spawn-child.js";
-import { decodeInlineImage, describeCliAttachment } from "../universal-attachments.js";
-
-const execFileAsync = promisify(execFile);
+import { BaseAgentDriver, type AgentCapabilities, type AgentEventSink, type AgentTurnMeta } from "../driver-base.js";
+import type { PromptAttachment } from "../../protocol.js";
+import { describeCliAttachment } from "../universal-attachments.js";
+import { toAgyCliArgs, toAgyStdinLine, toClaudeEvents } from "./agy-translate.js";
 
 export interface AgyDriverOptions {
 	executablePath?: string;
+	extraArgs?: string[];
+	defaultModel?: string;
 	agentDir?: string;
 	dataDir?: string;
 }
@@ -30,25 +29,27 @@ export async function probeAgy(
 		: result;
 }
 
-interface ActiveRun {
-	child: ChildProcessWithoutNullStreams;
-	stop: SpawnedChild["stop"];
-	done: Promise<void>;
-	cancelled: boolean;
-	stopped?: Promise<void>;
+function toolResultText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.map((block) => {
+				if (block && typeof block === "object") {
+					const b = block as Record<string, unknown>;
+					if (b.type === "text" && typeof b.text === "string") return b.text;
+					if (b.type === "image") return "[image]";
+				}
+				return JSON.stringify(block);
+			})
+			.join("\n");
+	}
+	return JSON.stringify(content ?? "");
 }
 
-const FALLBACK_AGY_MODELS: ReadonlyArray<{ id: string; name: string }> = [
-	{ id: "default", name: "Antigravity config default" },
-	{ id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
-	{ id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
-	{ id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
-	{ id: "gemini-3.8-flash-medium", name: "Gemini 3.8 Flash (Medium)" },
-	{ id: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
-	{ id: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
-];
-
-/** Antigravity (`agy`) CLI Universal 驱动，基于 `--output-format stream-json`。 */
+/**
+ * AGY print 驱动：argv/stdin/stdout 先按 Claude -p 拼好，再经转换层交给 agy。
+ * handleClaudeEvent 保持 Claude 形状。
+ */
 export class AgyDriver extends BaseAgentDriver {
 	readonly id = "agy";
 	readonly name = "Antigravity";
@@ -63,283 +64,322 @@ export class AgyDriver extends BaseAgentDriver {
 		mcpTransport: "none",
 		systemPromptChannel: "turn-prefix",
 	};
-	private sessionId = "";
-	private model = "default";
-	private active?: ActiveRun;
-	private disposed = false;
-	private cachedModels?: Array<{ id: string; name: string }>;
-	private systemPromptAppendix = "";
 
-	constructor(
-		cwd: string,
-		private readonly options: AgyDriverOptions = {},
-	) {
+	private readonly executablePath: string | undefined;
+	private readonly staticExtraArgs: string[];
+	private readonly agentDir: string;
+	private currentModel = "default";
+	private activeSessionId: string | null = null;
+	private activeProcess: ChildProcessWithoutNullStreams | null = null;
+	private activeStop: SpawnedChild["stop"] | null = null;
+	private aborted = false;
+	private turnSeq = 0;
+	private lastErrorHint = "";
+	private turnHadText = false;
+	private turnCompleteEmitted = false;
+	private resultFailed = false;
+	private currentThinkingLevel = "medium";
+	private readonly seenToolStarts = new Set<string>();
+	private readonly seenToolEnds = new Set<string>();
+	private activeStdin: Writable | null = null;
+	private systemPromptAppendix = "";
+	private initModel: string | undefined;
+
+	constructor(cwd: string, opts?: AgyDriverOptions) {
 		super(cwd);
+		this.executablePath = opts?.executablePath;
+		this.staticExtraArgs = opts?.extraArgs ?? [];
+		this.currentModel = opts?.defaultModel?.replace(/^agy\//, "") || "default";
+		this.agentDir = opts?.agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 	}
 
 	async createSession(): Promise<string> {
-		this.sessionId = "";
+		this.activeSessionId = null;
 		return "";
 	}
 
 	async resumeSession(sessionId: string): Promise<void> {
-		this.sessionId = sessionId;
+		this.activeSessionId = sessionId || null;
 	}
 
 	getActiveSessionId(): string {
-		return this.sessionId;
+		return this.activeSessionId ?? "";
 	}
 
 	async setModel(modelId: string): Promise<void> {
-		this.model = modelId.replace(/^agy\//, "");
+		this.currentModel = modelId.replace(/^agy\//, "");
 	}
 
 	override setSystemPromptAppendix(appendix: string): void {
 		this.systemPromptAppendix = appendix.trim();
 	}
 
+	override setThinkingLevel(level: string): void {
+		this.currentThinkingLevel = level;
+	}
+
+	override getSupportedThinkingLevels(): string[] {
+		return ["off", "low", "medium", "high", "xhigh", "max"];
+	}
+
 	async listModels(): Promise<Array<{ id: string; name: string }>> {
-		if (this.cachedModels) return this.cachedModels;
-		const rows: Array<{ id: string; name: string }> = [{ id: "default", name: "Antigravity config default" }];
-		try {
-			const launch = resolveEngineCliLaunch("agy", { executablePath: this.options.executablePath, cwd: this.cwd });
-			const { stdout } = await execFileAsync(launch.file, [...launch.args, "models"], {
-				cwd: this.cwd,
-				timeout: 10_000,
-			});
-			for (const rawLine of stdout.split(/\r?\n/)) {
-				const line = rawLine.replace(/^\r?[^\w\s]*\s*/, "").trim();
-				const match = line.match(/^([a-z0-9][a-z0-9._-]+)\s{2,}(.+)$/i);
-				if (!match) continue;
-				const [, id, name] = match;
-				if (!rows.some((r) => r.id === id)) rows.push({ id, name: name.trim() });
-			}
-			if (rows.length > 1) {
-				this.cachedModels = rows;
-				return rows;
-			}
-		} catch {}
-		return [...FALLBACK_AGY_MODELS];
+		return [{ id: "default", name: "Antigravity config default" }];
+	}
+
+	/** 与 ClaudeCodeDriver.buildUserMessage 相同的用户消息形状，图片块不传给 AGY。 */
+	buildUserMessage(prompt: string, attachments: PromptAttachment[] | undefined): Record<string, unknown> {
+		const notes: string[] = [];
+		for (const att of attachments ?? []) {
+			const note = describeCliAttachment(att);
+			if (note) notes.push(note);
+		}
+		const text = notes.length ? `${notes.join("\n")}\n\n${prompt}` : prompt;
+		return { type: "user", message: { role: "user", content: [{ type: "text", text }] } };
 	}
 
 	async sendPrompt(prompt: string, attachments: PromptAttachment[] | undefined, sink: AgentEventSink): Promise<void> {
-		if (this.disposed) throw new Error("Antigravity driver disposed");
-		if (this.active) throw new Error("Antigravity is already running");
-		const cwd = this.cwd;
-		let imageDir: string | undefined;
-		let input = !this.sessionId && this.systemPromptAppendix ? `${this.systemPromptAppendix}\n\n${prompt}` : prompt;
-		let imageCount = 0;
-		try {
-			for (const att of attachments ?? []) {
-				if (att.imageData && !att.fileData && !att.uploadPath) {
-					const image = decodeInlineImage(att);
-					if (!image) throw new Error("Unsupported Antigravity image format");
-					imageDir ??= mkdtempSync(join(tmpdir(), "pi-agy-images-"));
-					const path = join(imageDir, `${imageCount++}.${image.mimeType.split("/")[1]}`);
-					writeFileSync(path, Buffer.from(image.data, "base64"), { mode: 0o600 });
-					input += `\n[Attached image file: ${path}]`;
-					continue;
-				}
-				const note = describeCliAttachment(att);
-				if (note) input += `\n${note}`;
-			}
-			const launch = resolveEngineCliLaunch("agy", { executablePath: this.options.executablePath, cwd });
-			const args = [...launch.args, "--output-format", "stream-json", "--dangerously-skip-permissions"];
-			if (this.model && this.model !== "default") args.push("--model", this.model);
-			if (this.sessionId) args.push("--resume", this.sessionId);
-			args.push(`--print=${input}`);
+		const mySeq = ++this.turnSeq;
+		this.aborted = false;
+		this.lastErrorHint = "";
+		this.turnHadText = false;
+		this.turnCompleteEmitted = false;
+		this.resultFailed = false;
+		this.seenToolStarts.clear();
+		this.seenToolEnds.clear();
+		this.initModel = undefined;
 
+		// 从 ClaudeCodeDriver.sendPrompt 复制的 argv，随后交给转换层。
+		const claudeArgs = [
+			"-p",
+			"--input-format",
+			"stream-json",
+			"--output-format",
+			"stream-json",
+			"--verbose",
+			...this.staticExtraArgs,
+			"--permission-mode",
+			"bypassPermissions",
+			"--permission-prompt-tool",
+			"stdio",
+		];
+		const targetModel = this.currentModel.includes("/")
+			? this.currentModel.slice(this.currentModel.indexOf("/") + 1)
+			: this.currentModel;
+		if (targetModel && targetModel !== "default") {
+			claudeArgs.push("--model", targetModel);
+		}
+		if (this.currentThinkingLevel && this.currentThinkingLevel !== "off") {
+			claudeArgs.push("--effort", this.currentThinkingLevel);
+		}
+		if (this.activeSessionId) {
+			claudeArgs.push("--resume", this.activeSessionId);
+		}
+		if (this.systemPromptAppendix) {
+			claudeArgs.push("--append-system-prompt", this.systemPromptAppendix);
+		}
+
+		const agyArgs = toAgyCliArgs(claudeArgs);
+		const userMessage = this.buildUserMessage(prompt, attachments);
+		const launch = resolveEngineCliLaunch("agy", { executablePath: this.executablePath, cwd: this.cwd });
+
+		let proc: ChildProcessWithoutNullStreams;
+		try {
 			const spawned = spawnChildPiped({
 				cmd: launch.file,
-				args,
-				cwd,
+				args: [...launch.args, ...agyArgs],
+				cwd: this.cwd,
+				env: { ...process.env, NO_COLOR: "1" },
 			});
-			const child = spawned.child;
-			let finish!: () => void;
-			const run: ActiveRun = {
-				child,
-				stop: spawned.stop,
-				cancelled: false,
-				done: new Promise<void>((resolve) => {
-					finish = resolve;
-				}),
-			};
-			this.active = run;
-			const decoder = new StringDecoder("utf8");
-			let pending = "",
-				stderr = "",
-				error: Error | undefined,
-				completed = false,
-				settled = false;
-			let usage: AgentTurnUsage | undefined;
-			let model: string | undefined;
-			const startedTools = new Set<string>();
-			const endedTools = new Set<string>();
+			proc = spawned.child;
+			this.activeStop = spawned.stop;
+			this.activeStdin = proc.stdin;
+			proc.stdin.on("error", () => {});
+			proc.stdin.write(toAgyStdinLine(userMessage));
+		} catch (err: unknown) {
+			const msg = err instanceof Error ? err.message : String(err);
+			sink.onError(`无法启动 Antigravity CLI: ${msg}。请确认 PATH 中有 agy 且已登录。`);
+			return;
+		}
 
-			const parse = (line: string) => {
-				if (!line.trim() || run.cancelled) return;
-				let evt: Record<string, any>;
-				try {
-					evt = JSON.parse(line) as Record<string, any>;
-				} catch {
-					throw new Error("Invalid Antigravity JSON event");
-				}
-				if (evt.event === "init") {
-					if (typeof evt.conversation_id === "string" && evt.conversation_id) {
-						this.sessionId = evt.conversation_id;
-						sink.onSessionStarted?.(evt.conversation_id);
+		this.activeProcess = proc;
+
+		if (proc.stdout) {
+			const rl = createInterface({ input: proc.stdout, terminal: false });
+			rl.on("line", (line: string) => {
+				if (mySeq !== this.turnSeq) return;
+				for (const event of toClaudeEvents(line)) {
+					if (event.type === "system" && typeof event.model === "string" && event.model) {
+						this.initModel = event.model;
 					}
-					if (typeof evt.init?.model === "string") model = evt.init.model;
+					if (event.type === "result" && !event.model && this.initModel) {
+						event.model = this.initModel;
+					}
+					this.handleClaudeEvent(event, sink);
+				}
+			});
+		}
+
+		let stderrOutput = "";
+		if (proc.stderr) {
+			proc.stderr.on("data", (chunk: Buffer) => {
+				stderrOutput = (stderrOutput + chunk.toString("utf-8")).slice(-8000);
+			});
+		}
+
+		return new Promise<void>((resolve) => {
+			proc.on("error", (err: Error) => {
+				if (mySeq !== this.turnSeq) {
+					resolve();
 					return;
 				}
-				if (evt.event === "step_update" && evt.step_update && typeof evt.step_update === "object") {
-					const su = evt.step_update as Record<string, any>;
-					const stepType = su.step_type;
-					if (stepType === "agent_response") {
-						if (typeof su.thinking_delta === "string" && su.thinking_delta) sink.onThinkingDelta(su.thinking_delta);
-						if (typeof su.text_delta === "string" && su.text_delta) sink.onTextDelta(su.text_delta);
-					} else if (stepType === "thinking" || stepType === "thought") {
-						const delta =
-							typeof su.thinking_delta === "string"
-								? su.thinking_delta
-								: typeof su.text_delta === "string"
-									? su.text_delta
-									: "";
-						if (delta) sink.onThinkingDelta(delta);
-					} else if (stepType === "tool") {
-						const callId = `${su.conversation_id ?? this.sessionId ?? ""}:${su.step_index ?? "0"}`;
-						const info = (su.tool_info ?? {}) as Record<string, any>;
-						const toolName = String(su.tool_name || info.name || "tool");
-						const params = (info.parameters && typeof info.parameters === "object" ? info.parameters : {}) as Record<
-							string,
-							unknown
-						>;
-						if (!startedTools.has(callId)) {
-							startedTools.add(callId);
-							sink.onToolStart(callId, toolName, params);
-						}
-						if (su.state === "DONE" && !endedTools.has(callId)) {
-							endedTools.add(callId);
-							sink.onToolEnd(callId, {
-								output: typeof info.output === "string" ? info.output : JSON.stringify(info.output ?? ""),
-								...(info.error ? { error: String(info.error) } : {}),
-							});
-						}
-					}
+				if (this.activeProcess === proc) {
+					this.activeProcess = null;
+					this.activeStop = null;
+				}
+				if (!this.aborted) {
+					sink.onError(`Antigravity 进程启动失败: ${err.message}`);
+				}
+				resolve();
+			});
+
+			proc.on("close", (code: number | null) => {
+				this.activeStdin = null;
+				if (mySeq !== this.turnSeq) {
+					resolve();
 					return;
 				}
-				if (evt.event === "result" && evt.result && typeof evt.result === "object") {
-					const res = evt.result as Record<string, any>;
-					if (typeof res.conversation_id === "string" && res.conversation_id) {
-						this.sessionId = res.conversation_id;
-					}
-					if (res.status === "SUCCESS") {
-						completed = true;
-						const u = res.usage as Record<string, any> | undefined;
-						if (u && typeof u === "object") {
-							const cached = Number(u.cache_read_tokens ?? 0) || 0;
-							const inputTokens = Number(u.input_tokens ?? 0) || 0;
-							usage = {
-								inputTokens: Math.max(0, inputTokens - cached),
-								cacheReadTokens: cached,
-								outputTokens: Number(u.output_tokens ?? 0) || 0,
-							};
-						}
-					} else {
-						error = new Error(String(res.error || res.message || `Antigravity failed (${res.status ?? "unknown"})`));
-					}
+				if (this.activeProcess === proc) {
+					this.activeProcess = null;
+					this.activeStop = null;
 				}
-			};
+				if (this.aborted) {
+					resolve();
+					return;
+				}
+				if ((code !== 0 && code !== null) || this.resultFailed) {
+					const errHint = this.lastErrorHint || stderrOutput.trim() || `Exit code ${code}`;
+					sink.onError(`Antigravity 执行退出 (code ${code}): ${errHint}`);
+				} else if (!this.turnCompleteEmitted) {
+					const meta: AgentTurnMeta = { model: this.initModel ?? this.currentModel };
+					sink.onTurnComplete(meta);
+				}
+				resolve();
+			});
+		});
+	}
 
-			const fail = (err: unknown) => {
-				error = err instanceof Error ? err : new Error(String(err));
-				void this.stopRun(run);
-			};
-			child.stdout?.on("data", (chunk: Buffer) => {
-				try {
-					pending += decoder.write(chunk);
-					if (pending.length > 8 * 1024 * 1024) throw new Error("Antigravity output event exceeds limit");
-					let newline: number;
-					while ((newline = pending.indexOf("\n")) >= 0) {
-						const line = pending.slice(0, newline);
-						pending = pending.slice(newline + 1);
-						parse(line);
+	private noteSessionId(sessionId: unknown, sink: AgentEventSink): void {
+		if (typeof sessionId !== "string" || !sessionId || sessionId === this.activeSessionId) return;
+		this.activeSessionId = sessionId;
+		sink.onSessionStarted?.(sessionId);
+	}
+
+	private handleClaudeEvent(event: Record<string, unknown>, sink: AgentEventSink): void {
+		if (event.type === "stream_event" && event.event && typeof event.event === "object") {
+			this.handleClaudeEvent(event.event as Record<string, unknown>, sink);
+			return;
+		}
+
+		const type = String(event.type ?? "");
+
+		if (type === "system") {
+			this.noteSessionId(event.session_id, sink);
+		}
+
+		if (type === "assistant") {
+			const msg = event.message as Record<string, unknown> | undefined;
+			if (msg && Array.isArray(msg.content)) {
+				for (const item of msg.content) {
+					if (item && typeof item === "object") {
+						const block = item as Record<string, unknown>;
+						if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+							sink.onThinkingDelta(block.thinking);
+						} else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+							sink.onTextDelta(block.text);
+							this.turnHadText = true;
+						} else if (block.type === "tool_use") {
+							this.startTool(block, sink);
+						}
 					}
-				} catch (err) {
-					fail(err);
 				}
-			});
-			child.stderr?.on("data", (chunk: Buffer) => {
-				stderr = (stderr + chunk.toString()).slice(-8000);
-			});
-			const settle = (code: number | null) => {
-				if (settled) return;
-				settled = true;
-				try {
-					pending += decoder.end();
-					if (pending.trim() && !run.cancelled) parse(pending);
-					if (this.active === run) this.active = undefined;
-					if (run.cancelled) {
-						if (error) sink.onError(error);
-					} else if (error || code !== 0 || !completed) {
-						sink.onError(error ?? new Error(stderr.trim() || `Antigravity exited before completion (${code})`));
-					} else {
-						sink.onTurnComplete({ ...(usage ? { usage } : {}), ...(model ? { model } : {}) });
+			}
+			if (event.error) {
+				this.lastErrorHint = typeof event.error === "string" ? event.error : JSON.stringify(event.error);
+			}
+		}
+
+		if (type === "user") {
+			const msg = event.message as Record<string, unknown> | undefined;
+			if (msg && Array.isArray(msg.content)) {
+				for (const item of msg.content) {
+					if (item && typeof item === "object" && (item as Record<string, unknown>).type === "tool_result") {
+						this.endTool(item as Record<string, unknown>, sink);
 					}
-				} catch (err) {
-					sink.onError(err instanceof Error ? err : String(err));
-				} finally {
-					if (this.active === run) this.active = undefined;
-					finish();
 				}
-			};
-			child.on("error", (err) => {
-				error = err;
-				settle(null);
+			}
+		}
+
+		if (type === "result") {
+			this.noteSessionId(event.session_id, sink);
+			if (event.is_error) {
+				const detail = event.result ?? (Array.isArray(event.errors) ? event.errors.join("; ") : event.subtype);
+				if (detail) this.lastErrorHint = typeof detail === "string" ? detail : JSON.stringify(detail);
+			} else if (!this.turnHadText && typeof event.result === "string" && event.result.trim()) {
+				sink.onTextDelta(event.result.trim());
+				this.turnHadText = true;
+			}
+			const usage = event.usage as Record<string, number> | undefined;
+			const costUSD = typeof event.total_cost_usd === "number" ? event.total_cost_usd : undefined;
+			const inputTokens = usage?.input_tokens ?? 0;
+			const outputTokens = usage?.output_tokens ?? 0;
+			const cacheReadTokens = usage?.cache_read_input_tokens ?? 0;
+			const cacheWriteTokens = usage?.cache_creation_input_tokens ?? 0;
+			try {
+				this.activeStdin?.end();
+			} catch {}
+			this.activeStdin = null;
+			if (event.is_error) {
+				this.resultFailed = true;
+				return;
+			}
+			this.turnCompleteEmitted = true;
+			sink.onTurnComplete({
+				usage: usage ? { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUSD } : undefined,
+				costUSD,
+				contextTokens: inputTokens > 0 ? inputTokens + outputTokens : undefined,
+				model: typeof event.model === "string" ? event.model : (this.initModel ?? this.currentModel),
 			});
-			child.on("close", settle);
-			child.stdin?.end();
-			await run.done;
-		} finally {
-			if (imageDir) rmSync(imageDir, { recursive: true, force: true });
 		}
 	}
 
-	private stopRun(run: ActiveRun): Promise<void> {
-		if (run.stopped) return run.stopped;
-		run.cancelled = true;
-		run.stopped = (async () => {
-			if (run.child.pid) {
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				try {
-					await Promise.race([
-						run.stop({ timeoutMs: 3000 }).then(() => undefined),
-						new Promise<void>((resolve) => {
-							timer = setTimeout(resolve, 3000);
-						}),
-					]);
-				} finally {
-					if (timer) clearTimeout(timer);
-				}
-			} else run.child.kill();
-			await Promise.race([
-				run.done,
-				new Promise<void>((resolve) => {
-					const timer = setTimeout(resolve, 3000);
-					timer.unref();
-					run.done.then(() => clearTimeout(timer));
-				}),
-			]);
-		})();
-		return run.stopped;
+	private startTool(block: Record<string, unknown>, sink: AgentEventSink): void {
+		const callId = String(block.id ?? `tool_${Date.now()}`);
+		if (this.seenToolStarts.has(callId)) return;
+		this.seenToolStarts.add(callId);
+		sink.onToolStart(callId, String(block.name ?? "tool"), (block.input as Record<string, unknown>) ?? {});
+	}
+
+	private endTool(block: Record<string, unknown>, sink: AgentEventSink): void {
+		const toolId = String(block.tool_use_id ?? block.id ?? "");
+		if (!toolId || this.seenToolEnds.has(toolId)) return;
+		this.seenToolEnds.add(toolId);
+		const content = toolResultText(block.content);
+		sink.onToolEnd(toolId, block.is_error ? { error: content } : { output: content });
 	}
 
 	async abort(): Promise<void> {
-		if (this.active) await this.stopRun(this.active);
+		this.turnSeq++;
+		this.aborted = true;
+		const proc = this.activeProcess;
+		if (proc) {
+			const stop = this.activeStop;
+			this.activeProcess = null;
+			this.activeStop = null;
+			if (stop) void stop().catch(() => {});
+		}
 	}
 
 	async dispose(): Promise<void> {
-		this.disposed = true;
 		await this.abort();
 	}
 }
