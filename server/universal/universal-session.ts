@@ -1377,6 +1377,7 @@ export class UniversalSession implements DispatchSession {
 				},
 				onError: (err) => {
 					const errText = typeof err === "string" ? err : err.message;
+					if (turn.streamingMessage) turn.streamingMessage.errorMessage = errText;
 					this.emitNotice("error", `执行出错: ${errText}`, `Execution error: ${errText}`);
 					this.finalizeTurn(turn);
 				},
@@ -1426,6 +1427,7 @@ export class UniversalSession implements DispatchSession {
 			} catch (err: unknown) {
 				if (!isCurrent()) return;
 				const msg = err instanceof Error ? err.message : String(err);
+				if (turn.streamingMessage) turn.streamingMessage.errorMessage = msg;
 				this.emitNotice("error", `驱动执行异常: ${msg}`, `Driver execution error: ${msg}`);
 				this.finalizeTurn(turn);
 			} finally {
@@ -1439,6 +1441,7 @@ export class UniversalSession implements DispatchSession {
 			}
 		} catch (err) {
 			if (!isCurrent()) return;
+			if (turn.streamingMessage) turn.streamingMessage.errorMessage = String(err);
 			this.finalizeTurn(turn);
 			this.emitNotice("error", String(err), String(err));
 		}
